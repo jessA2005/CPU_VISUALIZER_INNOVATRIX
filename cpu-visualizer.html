@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CPU Execution Visualizer — write &amp; run your own program</title>
+    <link rel="stylesheet" href="cpu-style.css" />
+</head>
+<body>
+    <!-- Access gate: runs immediately, before anything renders. The ONLY
+         valid way to reach this page is a fresh "?guest=" link generated
+         by clicking Continue as Guest on the login page — no fallback to
+         a remembered session, so a bare/bookmarked URL always bounces
+         back to login, every time. -->
+    <script>
+        (function () {
+            "use strict";
+            var params = new URLSearchParams(window.location.search);
+            var name = params.get("guest");
+            if (!name || !name.trim()) {
+                window.location.replace("index.html");
+                return;
+            }
+            window.__guestName = name.trim();
+        })();
+    </script>
+
+    <!-- ============================================================= -->
+    <!-- APP SHELL                                                      -->
+    <!-- ============================================================= -->
+    <div class="app">
+
+        <!-- ========================================================= -->
+        <!-- 1. TOP CONTROL BAR                                         -->
+        <!-- ========================================================= -->
+        <header class="topbar">
+            <div class="brand">
+                <div class="brand-logo">CPU</div>
+                <div class="brand-text">
+                    <h1>Micro&shy;processor Execution Visualizer</h1>
+                    <p>Educational data-path &amp; pipeline simulator</p>
+                </div>
+            </div>
+
+            <div class="guest-chip" id="guest-chip" style="display:none;" title="Signed in as a guest">
+                <span class="guest-chip-dot"></span>
+                <span id="guest-chip-name">Guest</span>
+                <a href="index.html" id="guest-signout">Sign out</a>
+            </div>
+
+            <!-- Program flow chips: live summary of the running expression -->
+            <div class="flow-chips" id="flow-chips" aria-hidden="true">
+                <span class="chip" id="chip-x">x = 10</span>
+                <span class="chip-arrow">&rarr;</span>
+                <span class="chip" id="chip-mode">asm</span>
+                <span class="chip-arrow">&rarr;</span>
+                <span class="chip chip-accent" id="chip-y">y = ?</span>
+            </div>
+
+            <!-- Controls -->
+            <div class="controls">
+                <div class="segmented" role="tablist" aria-label="Choose input method">
+                    <button type="button" class="seg-btn active" id="tab-asm" data-mode="asm" role="tab" aria-selected="true">Assembly</button>
+                    <button type="button" class="seg-btn" id="tab-eqn" data-mode="eqn" role="tab" aria-selected="false">Equation</button>
+                </div>
+
+                <label class="field">
+                    <span>Input&nbsp;x</span>
+                    <input type="number" id="input-x" value="10" min="-999" max="999" step="1" />
+                </label>
+
+                <label class="field">
+                    <span>Speed</span>
+                    <select id="input-speed" title="How fast Run auto-steps">
+                        <option value="3600">0.1&times;</option>
+                        <option value="2700">0.25&times;</option>
+                        <option value="1800">0.5&times;</option>
+                        <option value="1200">0.75&times;</option>
+                        <option value="900" selected>1&times;</option>
+                        <option value="600">1.5&times;</option>
+                        <option value="350">3&times;</option>
+                        <option value="150">6&times;</option>
+                    </select>
+                </label>
+
+                <label class="field field-switch" id="field-pipeline" title="Show instructions overlapping in the pipeline, the way a real CPU runs them. Branches cause a short stall while they resolve, just like on real hardware. Disabled only if a run is very long (60+ steps) — the timing grid would get unreadable.">
+                    <span>Pipeline Mode</span>
+                    <span class="switch">
+                        <input type="checkbox" id="input-pipeline" />
+                        <span class="switch-track"><span class="switch-thumb"></span></span>
+                    </span>
+                </label>
+
+                <div class="btn-group">
+                    <button class="btn btn-primary" id="btn-load" title="Assemble (or compile) and run your program">Assemble &amp; Run</button>
+                    <button class="btn btn-ghost" id="btn-back" title="Step back one stage">&larr; Back</button>
+                    <button class="btn btn-primary" id="btn-step" title="Advance one stage (step-by-step execution)">Step &rarr;</button>
+                    <button class="btn btn-primary" id="btn-run" title="Automatically step through until you pause it">&#9654; Run</button>
+                    <button class="btn btn-ghost" id="btn-reset" title="Restore the initial state">Reset</button>
+                    <button class="btn btn-ghost btn-icon" id="btn-theme" title="Toggle light / dark mode">&#127769; Dark</button>
+                    <button class="btn btn-ghost btn-icon" id="btn-show-explain" title="Bring the &quot;In Plain English&quot; box back to a visible spot">&#128172; Explain</button>
+                </div>
+            </div>
+        </header>
+
+        <!-- ========================================================= -->
+        <!-- MAIN DASHBOARD: left | center | right                      -->
+        <!-- ========================================================= -->
+        <main class="dashboard">
+
+            <!-- ----------------------------------------------------- -->
+            <!-- 3. LEFT PANEL: Program memory + legend                 -->
+            <!-- ----------------------------------------------------- -->
+            <aside class="panel panel-left">
+                <div class="card">
+                    <div class="card-head">
+                        Source
+                        <select id="asm-examples" class="examples-select" title="Load an example program">
+                            <option value="">Examples&hellip;</option>
+                            <option value="arith">y = x + 5</option>
+                            <option value="branch">y = max(x, 5)</option>
+                            <option value="loop">sum 1..x (loop)</option>
+                        </select>
+                    </div>
+                    <div class="card-body">
+                        <div id="asm-panel">
+                            <textarea id="asm-source" class="asm-textarea" spellcheck="false" rows="11" placeholder="LDR  R3, =x&#10;LDR  R0, [R3]&#10;MOVS R1, #5&#10;ADDS R2, R0, R1&#10;STR  R2, [R3, #4]"></textarea>
+                        </div>
+                        <div id="eqn-panel" style="display:none;">
+                            <label class="eqn-label" for="eqn-source">y =</label>
+                            <input type="text" id="eqn-source" class="eqn-input" placeholder="e.g. (x + 2) * 3" autocomplete="off" spellcheck="false" />
+                            <div class="eqn-preview-label">Compiles to:</div>
+                            <pre class="eqn-preview" id="eqn-preview">&mdash;</pre>
+                        </div>
+                        <div class="error-panel" id="error-panel" style="display:none;"></div>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-head">Program Memory <span class="card-sub">(Flash 0x0800_0000)</span></div>
+                    <div class="card-body no-pad">
+                        <table class="data-table" id="prog-table">
+                            <thead>
+                                <tr><th>Addr</th><th>Instruction</th></tr>
+                            </thead>
+                            <tbody id="prog-list"><!-- rendered by script.js --></tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-head">Pipeline Legend</div>
+                    <div class="card-body">
+                        <ul class="legend">
+                            <li><span class="dot dot-fetch"></span> Fetch stage</li>
+                            <li><span class="dot dot-decode"></span> Decode stage</li>
+                            <li><span class="dot dot-execute"></span> Execute stage</li>
+                            <li><span class="dot dot-store"></span> Store / write-back</li>
+                            <li><span class="dot dot-data"></span> Active data flow</li>
+                        </ul>
+                    </div>
+                </div>
+
+                <div class="card floating-panel" id="plain-english-card">
+                    <div class="card-head drag-handle" id="plain-english-handle">
+                        <span class="drag-grip" aria-hidden="true">&#8942;&#8942;</span>
+                        In Plain English
+                        <button type="button" class="drag-reset" id="plain-english-reset" title="Return this box to its default spot">&#8635;</button>
+                    </div>
+                    <div class="card-body">
+                        <p class="simple-desc" id="simple-desc">Press &ldquo;Load Program&rdquo; to begin.</p>
+                    </div>
+                </div>
+            </aside>
+
+            <!-- ----------------------------------------------------- -->
+            <!-- 2. CENTER PANEL: CPU data-path diagram                 -->
+            <!-- ----------------------------------------------------- -->
+            <section class="panel panel-center">
+                <div class="card card-pipeline-grid" id="pipeline-grid-card" style="display:none;">
+                    <div class="card-head">
+                        Pipeline Timing
+                        <span class="card-sub">who's in which stage, cycle by cycle</span>
+                    </div>
+                    <div class="card-body no-pad">
+                        <div class="pipe-grid" id="pipe-grid"><!-- rendered by script.js --></div>
+                    </div>
+                </div>
+                <div class="card card-fill">
+                    <div class="card-head">
+                        Central Processing Unit
+                        <span class="pc-badge" title="Addresses are in hexadecimal (base 16): after ...C comes ...D, E, F, then ...10 — that's a normal jump of 4, not a mistake.">PC: <b id="pc-badge-val">0x00</b> <span class="pc-badge-dec" id="pc-badge-dec">(0)</span></span>
+                    </div>
+
+                    <!-- Scaling wrapper keeps the fixed-geometry diagram fitted -->
+                    <div class="diagram-wrap" id="diagram-wrap">
+                        <!-- Fixed logical canvas: 1000 x 600 -->
+                        <div class="diagram" id="diagram" data-stage="idle">
+
+                            <!-- SVG connection / wire layer -->
+                            <svg class="wires" viewBox="0 0 1000 600" preserveAspectRatio="none">
+                                <defs>
+                                    <marker id="arrow" markerWidth="7" markerHeight="7" refX="5.5" refY="3" orient="auto-start-reverse">
+                                        <path d="M0 0 L6 3 L0 6 z"></path>
+                                    </marker>
+                                </defs>
+                                <path class="wire" id="wire-pc-ir"     marker-end="url(#arrow)" d="M 100 345 L 100 390"></path>
+                                <path class="wire" id="wire-ir-dec"    marker-end="url(#arrow)" d="M 155 437 L 195 437 L 195 385 L 235 385"></path>
+                                <path class="wire" id="wire-dec-reg"   marker-end="url(#arrow)" d="M 355 330 L 367 330 L 367 250 L 380 250"></path>
+                                <path class="wire" id="wire-dec-imm"   marker-end="url(#arrow)" d="M 355 440 L 367 440 L 367 472 L 380 472"></path>
+                                <path class="wire" id="wire-dec-mem"   marker-end="url(#arrow)" d="M 295 270 L 295 100 L 840 100 L 840 200"></path>
+                                <path class="wire" id="wire-reg-alu-a" marker-end="url(#arrow)" d="M 510 180 L 538 180 L 538 285 L 565 285"></path>
+                                <path class="wire" id="wire-reg-alu-b" marker-end="url(#arrow)" d="M 510 250 L 548 250 L 548 400 L 565 400"></path>
+                                <path class="wire" id="wire-imm-wb"    marker-end="url(#arrow)" d="M 445 430 L 445 340"></path>
+                                <path class="wire" id="wire-alu-wb"    marker-end="url(#arrow)" d="M 700 335 L 730 335 L 730 540 L 430 540 L 430 340"></path>
+                                <path class="wire" id="wire-reg-mem"   marker-end="url(#arrow)" d="M 510 160 L 770 160 L 770 260 L 805 260"></path>
+                                <path class="wire" id="wire-mem-ram"   marker-end="url(#arrow)" d="M 875 300 L 895 300"></path>
+                                <path class="wire" id="wire-ram-mem"   marker-end="url(#arrow)" d="M 895 380 L 875 380"></path>
+                                <path class="wire" id="wire-mem-wb"    marker-end="url(#arrow)" d="M 840 485 L 840 560 L 460 560 L 460 340"></path>
+                                <path class="wire" id="wire-branch-pc" marker-end="url(#arrow)" d="M 632 430 L 632 585 L 100 585 L 100 362"></path>
+                            </svg>
+
+                            <!-- Stage zone backgrounds -->
+                            <div class="zone zone-fetch"   data-stage="FETCH"   style="left:12px;  width:182px;"><span>FETCH</span></div>
+                            <div class="zone zone-decode"  data-stage="DECODE"  style="left:204px; width:296px;"><span>DECODE</span></div>
+                            <div class="zone zone-execute" data-stage="EXECUTE" style="left:510px; width:246px;"><span>EXECUTE</span></div>
+                            <div class="zone zone-store"   data-stage="STORE"   style="left:766px; width:222px;"><span>STORE</span></div>
+
+                            <!-- CPU functional blocks (absolute geometry) -->
+                            <div class="cpu-block" id="blk-pc" title="Program Counter: holds the address of the next instruction. Addresses are hexadecimal — after ...C comes ...D, E, F, then ...10 (16 in decimal). A jump like 0x0C to 0x10 is a normal +4, not a skip."
+                                 style="left:45px; top:250px; width:110px; height:95px;">
+                                <span class="blk-name">PC</span>
+                                <span class="blk-val" id="blk-pc-val">0x00</span>
+                            </div>
+
+                            <div class="cpu-block" id="blk-ir" title="Instruction Register: holds the instruction currently being executed"
+                                 style="left:45px; top:390px; width:110px; height:95px;">
+                                <span class="blk-name">IR</span>
+                                <span class="blk-val mono" id="blk-ir-val">&mdash;</span>
+                            </div>
+
+                            <div class="cpu-block" id="blk-decoder" title="Instruction Decoder: interprets the opcode and drives control signals"
+                                 style="left:235px; top:270px; width:120px; height:230px;">
+                                <span class="blk-name">Instruction<br>Decoder</span>
+                            </div>
+
+                            <div class="cpu-block block-tall" id="blk-regfile" title="Register File: fast on-chip registers R0–R7"
+                                 style="left:380px; top:130px; width:130px; height:210px;">
+                                <span class="blk-name">Register File</span>
+                                <div class="blk-regs" id="blk-regs"><!-- rendered by script.js --></div>
+                            </div>
+
+                            <div class="cpu-block" id="blk-imm" title="Immediate Value unit: supplies constants encoded in the instruction"
+                                 style="left:380px; top:430px; width:130px; height:85px;">
+                                <span class="blk-name">Immediate</span>
+                                <span class="blk-val" id="blk-imm-val">&mdash;</span>
+                            </div>
+
+                            <div class="cpu-block block-alu" id="blk-alu" title="Arithmetic Logic Unit: performs the actual computation"
+                                 style="left:565px; top:240px; width:135px; height:190px;">
+                                <span class="blk-name">ALU</span>
+                                <span class="blk-val" id="blk-alu-val">&mdash;</span>
+                            </div>
+
+                            <div class="cpu-block block-tall" id="blk-memif" title="Memory Interface: bridges the CPU core to data memory"
+                                 style="left:805px; top:200px; width:70px; height:285px;">
+                                <span class="blk-name vertical">Memory<br>Interface</span>
+                            </div>
+
+                            <div class="cpu-block block-tall block-ram" id="blk-ram" title="Data memory (RAM): holds variables x and y"
+                                 style="left:895px; top:200px; width:95px; height:285px;">
+                                <span class="blk-name">Data<br>Memory</span>
+                                <div class="blk-ram" id="blk-ram-mini"><!-- rendered by script.js --></div>
+                            </div>
+
+                            <!-- Dynamic value bubbles layer -->
+                            <div class="bubbles" id="bubbles"></div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- ----------------------------------------------------- -->
+            <!-- 4 + 5. RIGHT PANEL: RAM variables + register bank      -->
+            <!-- ----------------------------------------------------- -->
+            <aside class="panel panel-right">
+                <div class="card">
+                    <div class="card-head">Data Memory <span class="card-sub">(Variables)</span></div>
+                    <div class="card-body no-pad">
+                        <table class="data-table">
+                            <thead>
+                                <tr><th>Address</th><th>Var</th><th>Value</th></tr>
+                            </thead>
+                            <tbody id="ram-list"><!-- rendered by script.js --></tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-head">Register Bank</div>
+                    <div class="card-body no-pad">
+                        <table class="data-table">
+                            <thead>
+                                <tr><th>Register</th><th>Value</th></tr>
+                            </thead>
+                            <tbody id="reg-list"><!-- rendered by script.js --></tbody>
+                        </table>
+                    </div>
+                </div>
+            </aside>
+        </main>
+
+        <!-- ========================================================= -->
+        <!-- 6. STATUS / EXPLANATION BAR                                -->
+        <!-- ========================================================= -->
+        <footer class="statusbar">
+            <div class="stage-track">
+                <div class="stage-chip" data-stage="FETCH"><span>Fetch</span></div>
+                <div class="stage-chip" data-stage="DECODE"><span>Decode</span></div>
+                <div class="stage-chip" data-stage="EXECUTE"><span>Execute</span></div>
+                <div class="stage-chip" data-stage="STORE"><span>Store</span></div>
+            </div>
+
+            <div class="status-text">
+                <div class="status-desc" id="status-desc">System ready. Press <b>Step</b> or <b>Run</b> to begin.</div>
+            </div>
+
+            <div class="status-meta">
+                <div class="meta-item">Cycle <b id="meta-cycle">0</b>/<span id="meta-total">4</span></div>
+                <div class="progress"><div class="progress-fill" id="progress-fill"></div></div>
+            </div>
+        </footer>
+    </div>
+
+    <div class="confetti-layer" id="confetti-layer" aria-hidden="true"></div>
+
+    <script src="script.js" defer></script>
+    <script>
+        (function () {
+            "use strict";
+            if (!window.__guestName) return;
+            var chip = document.getElementById("guest-chip");
+            document.getElementById("guest-chip-name").textContent = window.__guestName;
+            chip.style.display = "";
+            document.getElementById("guest-signout").addEventListener("click", function () {});
+        })();
+    </script>
+</body>
+</html>
